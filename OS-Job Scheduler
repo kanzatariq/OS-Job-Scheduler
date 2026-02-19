@@ -1,0 +1,266 @@
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <pthread.h>
+#include <unistd.h>
+#include <time.h>
+#include <signal.h>
+#include <sys/wait.h>
+
+#define MAX_JOBS 50
+#define MAX_CMD_LEN 256
+#define LOG_FILE "scheduler.log"
+
+typedef struct {
+    int id;
+    char command[MAX_CMD_LEN];
+    int interval; // in seconds
+    time_t next_run;
+    int enabled;
+    pthread_t thread;
+} Job;
+
+Job jobs[MAX_JOBS];
+int job_count = 0;
+pthread_mutex_t jobs_mutex = PTHREAD_MUTEX_INITIALIZER;
+int running = 1;
+
+void log_message(const char *msg) {
+    FILE *fp = fopen(LOG_FILE, "a");
+    if (fp) {
+        time_t now = time(NULL);
+        char *timestr = ctime(&now);
+        timestr[strlen(timestr)-1] = '\0'; // remove newline
+        fprintf(fp, "[%s] %s\n", timestr, msg);
+        fclose(fp);
+    }
+}
+
+void execute_command(const char *cmd) {
+    char log_buf[512];
+    snprintf(log_buf, sizeof(log_buf), "Executing: %s", cmd);
+    log_message(log_buf);
+    
+    pid_t pid = fork();
+    if (pid == 0) {
+        // Child process
+        execl("/bin/sh", "sh", "-c", cmd, NULL);
+        exit(1);
+    } else if (pid > 0) {
+        // Parent process
+        int status;
+        waitpid(pid, &status, 0);
+        if (WIFEXITED(status)) {
+            snprintf(log_buf, sizeof(log_buf), "Command completed with exit code: %d", WEXITSTATUS(status));
+            log_message(log_buf);
+        }
+    }
+}
+
+void* job_thread(void *arg) {
+    Job *job = (Job*)arg;
+    char log_buf[256];
+    
+    while (running && job->enabled) {
+        time_t current = time(NULL);
+        
+        if (current >= job->next_run) {
+            execute_command(job->command);
+            job->next_run = current + job->interval;
+        }
+        
+        sleep(1);
+    }
+    
+    snprintf(log_buf, sizeof(log_buf), "Job %d thread terminated", job->id);
+    log_message(log_buf);
+    return NULL;
+}
+
+int add_job(const char *cmd, int interval) {
+    pthread_mutex_lock(&jobs_mutex);
+    
+    if (job_count >= MAX_JOBS) {
+        pthread_mutex_unlock(&jobs_mutex);
+        return -1;
+    }
+    
+    Job *job = &jobs[job_count];
+    job->id = job_count + 1;
+    strncpy(job->command, cmd, MAX_CMD_LEN - 1);
+    job->command[MAX_CMD_LEN - 1] = '\0';
+    job->interval = interval;
+    job->next_run = time(NULL) + interval;
+    job->enabled = 1;
+    
+    if (pthread_create(&job->thread, NULL, job_thread, job) != 0) {
+        pthread_mutex_unlock(&jobs_mutex);
+        return -1;
+    }
+    
+    job_count++;
+    
+    char log_buf[512];
+    snprintf(log_buf, sizeof(log_buf), "Added job %d: '%s' (interval: %ds)", job->id, cmd, interval);
+    log_message(log_buf);
+    
+    pthread_mutex_unlock(&jobs_mutex);
+    return job->id;
+}
+
+void list_jobs() {
+    pthread_mutex_lock(&jobs_mutex);
+    
+    printf("\n%-5s %-10s %-10s %-40s\n", "ID", "STATUS", "INTERVAL", "COMMAND");
+    printf("-----------------------------------------------------------------------\n");
+    
+    for (int i = 0; i < job_count; i++) {
+        printf("%-5d %-10s %-10ds %-40s\n", 
+               jobs[i].id, 
+               jobs[i].enabled ? "ENABLED" : "DISABLED",
+               jobs[i].interval,
+               jobs[i].command);
+    }
+    
+    pthread_mutex_unlock(&jobs_mutex);
+}
+
+void remove_job(int id) {
+    pthread_mutex_lock(&jobs_mutex);
+    
+    for (int i = 0; i < job_count; i++) {
+        if (jobs[i].id == id) {
+            jobs[i].enabled = 0;
+            pthread_join(jobs[i].thread, NULL);
+            
+            // Shift remaining jobs
+            for (int j = i; j < job_count - 1; j++) {
+                jobs[j] = jobs[j + 1];
+            }
+            job_count--;
+            
+            char log_buf[128];
+            snprintf(log_buf, sizeof(log_buf), "Removed job %d", id);
+            log_message(log_buf);
+            
+            printf("Job %d removed successfully.\n", id);
+            pthread_mutex_unlock(&jobs_mutex);
+            return;
+        }
+    }
+    
+    printf("Job %d not found.\n", id);
+    pthread_mutex_unlock(&jobs_mutex);
+}
+
+void signal_handler(int sig) {
+    running = 0;
+}
+
+void print_menu() {
+    printf("\n=== Job Scheduler Menu ===\n");
+    printf("1. Add new job\n");
+    printf("2. List all jobs\n");
+    printf("3. Remove job\n");
+    printf("4. View log\n");
+    printf("5. Exit\n");
+    printf("Choose option: ");
+}
+
+void view_log() {
+    FILE *fp = fopen(LOG_FILE, "r");
+    if (!fp) {
+        printf("No log file found.\n");
+        return;
+    }
+    
+    printf("\n=== Scheduler Log ===\n");
+    char line[512];
+    while (fgets(line, sizeof(line), fp)) {
+        printf("%s", line);
+    }
+    fclose(fp);
+}
+
+int main() {
+    signal(SIGINT, signal_handler);
+    signal(SIGTERM, signal_handler);
+    
+    log_message("=== Job Scheduler Started ===");
+    printf("Job Scheduler/Task Runner\n");
+    printf("Logging to: %s\n", LOG_FILE);
+    
+    int choice;
+    char cmd[MAX_CMD_LEN];
+    int interval, job_id;
+    
+    while (running) {
+        print_menu();
+        
+        if (scanf("%d", &choice) != 1) {
+            while (getchar() != '\n'); // clear input buffer
+            continue;
+        }
+        getchar(); // consume newline
+        
+        switch (choice) {
+            case 1:
+                printf("Enter command to execute: ");
+                fgets(cmd, MAX_CMD_LEN, stdin);
+                cmd[strcspn(cmd, "\n")] = 0; // remove newline
+                
+                printf("Enter interval (seconds): ");
+                scanf("%d", &interval);
+                getchar();
+                
+                if (interval <= 0) {
+                    printf("Invalid interval. Must be > 0\n");
+                    break;
+                }
+                
+                job_id = add_job(cmd, interval);
+                if (job_id > 0) {
+                    printf("Job added successfully with ID: %d\n", job_id);
+                } else {
+                    printf("Failed to add job. Maximum jobs reached.\n");
+                }
+                break;
+                
+            case 2:
+                list_jobs();
+                break;
+                
+            case 3:
+                printf("Enter job ID to remove: ");
+                scanf("%d", &job_id);
+                getchar();
+                remove_job(job_id);
+                break;
+                
+            case 4:
+                view_log();
+                break;
+                
+            case 5:
+                printf("Shutting down scheduler...\n");
+                running = 0;
+                break;
+                
+            default:
+                printf("Invalid option.\n");
+        }
+    }
+    
+    // Cleanup
+    pthread_mutex_lock(&jobs_mutex);
+    for (int i = 0; i < job_count; i++) {
+        jobs[i].enabled = 0;
+        pthread_join(jobs[i].thread, NULL);
+    }
+    pthread_mutex_unlock(&jobs_mutex);
+    
+    log_message("=== Job Scheduler Stopped ===");
+    printf("Scheduler stopped. All jobs terminated.\n");
+    
+    return 0;
+}
